@@ -4,8 +4,10 @@
 #        .\sim.ps1 -Belady -Ref 0,2,1,6,4,0,1,0,3,1,2,1,5,0,2
 param(
     [string]$Algo = "All",
-    [int]$Frames = 3,
-    [string]$Ref = "",
+    [string]$Frames = "3",
+    [AllowEmptyCollection()]
+    [AllowEmptyString()]
+    [string[]]$Ref = @(),
     [switch]$Belady,
     [switch]$Quiet
 )
@@ -16,80 +18,112 @@ function Fail($msg) {
     exit 1
 }
 
-$tokens = @($Ref -split '[,\s]+' | Where-Object { $_ -ne '' })
-if ($tokens.Count -eq 0) { Fail "Reference string is empty. Example: -Ref 1,2,3,1" }
-foreach ($t in $tokens) {
-    if ($t -notmatch '^\d+$') { Fail "Bad page number '$t'. Use non-negative whole numbers, e.g. -Ref 1,2,3" }
+$inputText = $Ref -join ','
+if ([string]::IsNullOrWhiteSpace($inputText)) { Fail "Reference string is empty. Example: -Ref 1,2,3,1" }
+$pages = foreach ($group in $inputText.Split(',')) {
+    if ([string]::IsNullOrWhiteSpace($group)) { Fail "A page number is missing between commas." }
+    foreach ($token in ($group.Trim() -split '\s+')) {
+        $value = 0
+        if ($token -notmatch '^\d+$' -or -not [int]::TryParse($token, [ref]$value)) {
+            Fail "Bad page number '$token'. Use a non-negative 32-bit integer."
+        }
+        $value
+    }
 }
-$pages = [int[]]$tokens
-if ($Frames -lt 1) { Fail "-Frames must be 1 or more (you gave $Frames)." }
+$frameCount = 0
+if (-not [int]::TryParse($Frames, [ref]$frameCount) -or $frameCount -lt 1) {
+    Fail "-Frames must be a positive whole number."
+}
+
+$list = switch ($Algo.Trim().ToUpperInvariant()) {
+    'ALL'  { 'FIFO', 'LRU', 'OPT' }
+    'FIFO' { 'FIFO' }
+    'LRU'  { 'LRU' }
+    'OPT'  { 'OPT' }
+    default { Fail "Unknown algorithm '$Algo'. Use FIFO, LRU, OPT or All." }
+}
 
 # ---------- 2. CALCULATION: one function simulates one algorithm ----------
-# Returns the number of page faults. Prints each step if $Show is true.
-function Run-Sim {
-    param([string]$Name, [int]$N, [int[]]$Seq, [bool]$Show)
+function Find-FifoSlot([int[]]$LoadedAt) {
+    $oldest = 0
+    for ($slot = 1; $slot -lt $LoadedAt.Length; $slot++) {
+        if ($LoadedAt[$slot] -lt $LoadedAt[$oldest]) { $oldest = $slot }
+    }
+    return $oldest
+}
 
-    $mem = New-Object System.Collections.ArrayList   # pages now in the frames
-    $loadStep = @{}                                  # page -> step when it was loaded (for FIFO)
-    $lastUse = @{}                                   # page -> step of last access (for LRU)
+function Find-LruSlot([int[]]$UsedAt) {
+    $oldest = 0
+    for ($slot = 1; $slot -lt $UsedAt.Length; $slot++) {
+        if ($UsedAt[$slot] -lt $UsedAt[$oldest]) { $oldest = $slot }
+    }
+    return $oldest
+}
+
+function Find-OptSlot([int[]]$Slots, [int[]]$Pages, [int]$Step, [int[]]$LoadedAt) {
+    $chosen = 0
+    $furthest = -1
+    for ($slot = 0; $slot -lt $Slots.Length; $slot++) {
+        $nextUse = $Pages.Length
+        for ($after = $Step + 1; $after -lt $Pages.Length; $after++) {
+            if ($Pages[$after] -eq $Slots[$slot]) {
+                $nextUse = $after
+                break
+            }
+        }
+        if ($nextUse -gt $furthest -or ($nextUse -eq $furthest -and $LoadedAt[$slot] -lt $LoadedAt[$chosen])) {
+            $furthest = $nextUse
+            $chosen = $slot
+        }
+    }
+    return $chosen
+}
+
+function Invoke-PageSimulation([string]$Policy, [int]$Capacity, [int[]]$Pages, [bool]$ShowSteps) {
+    $slotCount = [Math]::Min($Capacity, [Math]::Max(12, $Pages.Length))
+    $slots = [int[]](@(-1) * $slotCount)
+    $loadedAt = [int[]]::new($slotCount)
+    $usedAt = [int[]]::new($slotCount)
     $faults = 0
-
-    if ($Show) {
+    if ($ShowSteps) {
         Write-Host ""
-        Write-Host "$Name   frames = $N   reference string: $($Seq -join ' ')" -ForegroundColor Cyan
-        Write-Host ("{0,-6}{1,-6}{2,-16}{3}" -f "Step", "Page", "Frames", "Result")
+        Write-Host "$Policy / $Capacity frames"
+        if ($slotCount -lt $Capacity) { Write-Host "Frames F$slotCount and above remain empty." }
+        $headings = for ($slot = 0; $slot -lt $slotCount; $slot++) { "F$slot" }
+        Write-Host ("{0,4} {1,4}  {2}  {3}" -f 'Step', 'Page', (($headings | ForEach-Object { $_.PadLeft(3) }) -join ' '), 'Result')
     }
 
-    for ($i = 0; $i -lt $Seq.Count; $i++) {
-        $page = $Seq[$i]
-        $out = $null
-
-        if ($mem.Contains($page)) {
-            $result = "hit"
-        }
-        else {
+    for ($step = 0; $step -lt $Pages.Length; $step++) {
+        $page = $Pages[$step]
+        $slot = [Array]::IndexOf($slots, $page)
+        $result = 'hit'
+        if ($slot -lt 0) {
             $faults++
-            if ($mem.Count -lt $N) {
-                [void]$mem.Add($page)                # there is a free frame
-                $result = "fault"
+            $result = 'fault'
+            $slot = [Array]::IndexOf($slots, -1)
+            if ($slot -lt 0) {
+                $slot = switch ($Policy) {
+                    'FIFO' { Find-FifoSlot $loadedAt }
+                    'LRU'  { Find-LruSlot $usedAt }
+                    'OPT'  { Find-OptSlot $slots $Pages $step $loadedAt }
+                }
+                $result = "fault, out $($slots[$slot])"
             }
-            else {
-                # no free frame: choose a victim page
-                $victim = $mem[0]
-                if ($Name -eq "FIFO") {
-                    foreach ($f in $mem) { if ($loadStep[$f] -lt $loadStep[$victim]) { $victim = $f } }
-                }
-                elseif ($Name -eq "LRU") {
-                    foreach ($f in $mem) { if ($lastUse[$f] -lt $lastUse[$victim]) { $victim = $f } }
-                }
-                else {   # OPT: the page whose next use is farthest in the future
-                    $farthest = -1
-                    foreach ($f in $mem) {
-                        $next = [int]::MaxValue          # never used again
-                        for ($j = $i + 1; $j -lt $Seq.Count; $j++) {
-                            if ($Seq[$j] -eq $f) { $next = $j; break }
-                        }
-                        if ($next -gt $farthest) { $farthest = $next; $victim = $f }
-                    }
-                }
-                $mem[$mem.IndexOf($victim)] = $page
-                $out = $victim
-                $result = "fault, out $victim"
-            }
-            $loadStep[$page] = $i
+            $slots[$slot] = $page
+            $loadedAt[$slot] = $step
         }
-        $lastUse[$page] = $i
+        $usedAt[$slot] = $step
 
-        if ($Show) {
-            $color = "Green"
-            if ($result -ne "hit") { $color = "Yellow" }
-            Write-Host ("{0,-6}{1,-6}{2,-16}{3}" -f ($i + 1), $page, ($mem -join ' '), $result) -ForegroundColor $color
+        if ($ShowSteps) {
+            $shown = foreach ($value in $slots) {
+                if ($value -lt 0) { '  .' } else { "$value".PadLeft(3) }
+            }
+            Write-Host ("{0,4} {1,4}  {2}  {3}" -f ($step + 1), $page, ($shown -join ' '), $result)
         }
     }
-
-    if ($Show) {
-        $rate = [math]::Round(100.0 * $faults / $Seq.Count, 1)
-        Write-Host "Page faults: $faults of $($Seq.Count) references   (fault rate $rate %)"
+    if ($ShowSteps) {
+        $rate = [Math]::Round(100.0 * $faults / $Pages.Length, 1)
+        Write-Host "Page faults: $faults of $($Pages.Length) references (fault rate $rate %)"
     }
     return $faults
 }
@@ -102,7 +136,7 @@ if ($Belady) {
     $prev = -1
     $anomaly = $false
     for ($n = 1; $n -le 6; $n++) {
-        $f = Run-Sim -Name "FIFO" -N $n -Seq $pages -Show $false
+        $f = Invoke-PageSimulation "FIFO" $n $pages $false
         $note = ""
         if ($prev -ge 0 -and $f -gt $prev) { $note = "   <-- more frames, MORE faults (anomaly)"; $anomaly = $true }
         Write-Host ("{0,-8}{1}{2}" -f $n, $f, $note)
@@ -113,19 +147,12 @@ if ($Belady) {
     exit 0
 }
 
-$algoUp = $Algo.ToUpper()
-$list = @()
-if ($algoUp -eq "ALL") { $list = @("FIFO", "LRU", "OPT") }
-elseif (@("FIFO", "LRU", "OPT") -contains $algoUp) { $list = @($algoUp) }
-else { Fail "Unknown algorithm '$Algo'. Use FIFO, LRU, OPT or All." }
-
 $results = @{}
-foreach ($a in $list) {
-    $results[$a] = Run-Sim -Name $a -N $Frames -Seq $pages -Show (-not $Quiet)
+foreach ($policy in $list) {
+    $results[$policy] = Invoke-PageSimulation $policy $frameCount $pages (-not $Quiet)
 }
-
-if ($list.Count -gt 1) {
-    Write-Host ""
-    Write-Host "COMPARISON (frames = $Frames)" -ForegroundColor Cyan
-    foreach ($a in $list) { Write-Host ("{0,-6}{1} page faults" -f $a, $results[$a]) }
+Write-Host ""
+Write-Host "COMPARISON (frames = $frameCount)"
+foreach ($policy in $list) {
+    Write-Host ("{0,-6}{1} page faults" -f $policy, $results[$policy])
 }
